@@ -1,197 +1,185 @@
-# cutimg - Image Cutout and Preprocessing Skill
+# cutimg - Standard Multi-Survey Cutout Procedure
 
-## Description
+## Purpose
+This document defines a standard, reusable image-cutout workflow for multiple surveys.
+It is designed for agents: read this file for the rules and `cutimg_example.py` for copyable snippet blocks.
 
-This skill provides capabilities for cutting out and preprocessing astronomical images from various surveys (UVOT, SDSS, DESI, 2MASS, VISTA, WISE/UNWISE, Pan-STARRS) around a target coordinate. It handles sky subtraction, background normalization, exposure time correction, sigma image calculation, and mask generation.
+Reference snippets: `skills/imagebasis/cutimg_example.py`
 
-## Key Features
+## Scope
+Supported surveys and instruments:
+- Swift UVOT: `UVW2`, `UVM2`, `UVW1`, `U`, `B`, `V`
+- SDSS: `u`, `g`, `r`, `i`, `z`
+- DESI Legacy: `g`, `r`, `z`
+- 2MASS: `J`, `H`, `K`
+- VISTA: `J`, `H`, `Ks`
+- WISE: `W1`, `W2`, `W3`, `W4`
+- unWISE: `W1`, `W2`
+- Pan-STARRS: `g`, `r`, `i`, `z`, `y`
 
-- **Multi-survey support**: Handles FITS images from Swift UVOT, SDSS, DESI, 2MASS, VISTA, WISE, UNWISE, and Pan-STARRS
-- **Sky subtraction**: Uses sigma-clipped statistics for robust background estimation
-- **Exposure normalization**: Normalizes flux by exposure time for proper surface brightness units
-- **Cutout generation**: Creates square cutouts around specified RA/Dec coordinates
-- **Uncertainty mapping**: Calculates sigma images (error maps) from read noise and Poisson statistics
-- **Source masking**: Generates detection masks using SExtractor-like parameters (deblending, growth)
-- **PSF modeling**: Supports PSF generation for VISTA and 2MASS images
+## Core Rule Set
+- Use `IM.image(...)` to load images and keep `unit='cR'` unless explicitly overridden.
+- Extract a cutout centered on target coordinates with `img.img_cut(ra, dec, cutr)`.
+- Build sigma map with `img.cal_sigma_image(expt, gain=1.)` and propagate the cutout slice.
+- Build mask with `img.generate_cutmask(...)` using survey-appropriate `psfFWHM`.
+- Always mask NaN pixels in `img.cut_mask_image`.
+- Write output with `img.write_imcut(ra, dec, outname, header=header)`.
 
-## Capabilities
+## Sky Subtraction Policy
+- Default for all surveys except 2MASS:
+  - Compute `sky_median` with `sigma_clipped_stats`.
+  - Subtract as `img.data.data = img.data.data - sky_median`.
+- Special handling for 2MASS only:
+  - Use polynomial sky model with `img.sky_subtraction(polyfit=True, order=3, ...)`.
+  - This is required due to broad background structure in 2MASS tiles.
+  - See snippet section `2MASS sky subtraction (required special case)` in `cutimg_example.py`.
 
-```python
-# Core operations
-- Sky subtraction: sigma_clipped_stats()
-- Exposure normalization: divide by EXPTIME
-- Image cutout: img_cut(ra, dec, radius_arcsec)
-- Sigma image: cal_sigma_image(expt, gain)
-- Mask generation: generate_cutmask(psf_fwhm, nsigma, npixels, deblend)
-- Write output: write_imcut(ra, dec, filename, header)
+## Standard Workflow
+1. Initialize target info (`tagname`, `ra`, `dec`, `cutr`, paths).
+2. For each survey and band:
+   - Load image and header.
+   - Apply sky subtraction policy (default or 2MASS special).
+   - Optionally divide by exposure where required by the instrument product.
+   - Cut image around target.
+   - Build sigma map and mask.
+   - Save cut FITS.
+3. For surveys where PSF products are needed, generate or prepare PSF files.
+4. Optionally save QC plots (cutout + mask overlays, sky subtraction diagnostics).
 
-# Supported surveys
-# UVOT: UVW2, UVM2, UVW1, U, B, V
-# SDSS: u, g, r, i, z
-# DESI: g, r, z
-# 2MASS: J, H, Ks
-# VISTA: J, H, Ks
-# WISE/UNWISE: W1, W2, W3, W4
-# Pan-STARRS: g, r, i, z, y
-```
+## Instrument Procedures
 
-## Dependencies
+### 1) UVOT
+Goal: cut UVOT `_sk.img.gz` images and produce clean science, sigma, and mask layers.
 
-```python
-import numpy as np
-import matplotlib.pyplot as plt
-from astropy.table import Table
-from astropy import units as u
-from astropy.cosmology import FlatLambdaCDM, z_at_value
-from astropy.io import fits
-from astropy.time import Time
-import os
-import shutil
-import galfits.images as IM  # Custom library for galaxy fitting
-import galfits.galaxy as gala
-from galfits import gsutils
-import gzip
-import json
-from astropy.wcs import WCS
-from astropy.stats import sigma_clipped_stats
-from scipy.signal import convolve2d
-from scipy.ndimage import binary_dilation
-from reproject import reproject_exact, reproject_adaptive
-import jax.numpy as jnp
-```
+Procedure:
+- File pattern: `sw{obsid}{keyword}_sk.img.gz`.
+- Use `hdu=1` and read `EXPOSURE` from extension header.
+- Build edge/background mask from smoothed image (`convolve2d` kernel), estimate sky with sigma clipping, subtract median sky.
+- Divide by exposure time.
+- Create cutout and sigma map (`fac1`, `fac2` may be kept at defaults unless calibrated values are known).
+- Generate mask with UVOT-specific PSF FWHM.
 
-## Usage Example
+Reference snippet:
+- `UVOT cutout procedure` in `cutimg_example.py`.
 
-```python
-from galfits.images import image
+### 2) SDSS
+Goal: standard cutout from `sdss_{band}.fits` with median-sky subtraction.
 
-# Define target
-tagname = "J0351-1219"
-ra, dec = 57.91759, -12.32013  # Target coordinates (degrees)
-z = 3.29764  # Redshift
-ebv = 0.0376  # Galactic extinction
-cutr = 30  # Cutout radius (arcsec)
+Procedure:
+- Load `hdu=0`, read `EXPTIME`.
+- Subtract `sky_median` only.
+- Cut image, compute sigma image, build mask with SDSS-like PSF (`~1.3-1.7` arcsec depending on seeing policy).
+- Save `sdss_{band}.fits` cut product.
 
-# Setup paths
-datapath = f"./data/{tagname}/"
-cutpath = f"./datacut/{tagname}/"
+Reference snippet:
+- `SDSS cutout procedure` in `cutimg_example.py`.
 
-# For UVOT images
-keywords = {
-    'UVW2': 'uw2',
-    'UVM2': 'um2',
-    'UVW1': 'uw1',
-    'U': 'uuu',
-    'B': 'ubb',
-    'V': 'uvv',
-}
-psfFWHM = {
-    'UVW2': 2.92,
-    'UVM2': 2.45,
-    'UVW1': 2.37,
-    'U': 2.37,
-    'B': 2.19,
-    'V': 2.18,
-}
+### 3) DESI
+Goal: produce cutouts from DESI g/r/z products.
 
-Bands = ['UVW2', 'UVM2', 'UVW1', 'U', 'B', 'V']
+Procedure:
+- Load `desi_{band}.fits`.
+- Subtract `sky_median` only.
+- Use fixed or header-driven exposure convention (keep consistent inside one project).
+- Cut image, sigma, mask.
+- Save to `desi_{band}.fits`.
 
-for Band in Bands:
-    # Load image
-    img = IM.image(
-        datapath + f'{{obsid}}/uvot/image/sw{{obsid}}{{keywords[Band]}}_sk.img.gz',
-        hdu=1,
-        unit='cR'
-    )
-    
-    # Get header and exposure
-    hdu = fits.open(imgpath)
-    header = hdu[1].header
-    expt = hdu[1].header['EXPOSURE']
-    
-    # Load data
-    data = np.array(img.data.data, dtype=np.float32)
-    
-    # Sky subtraction: create mask and subtract
-    kernel = np.ones((5, 5), dtype=np.float32)
-    kernel /= np.sum(kernel)
-    conv = convolve2d(data, kernel, mode='same')
-    mask = (conv == 0.)
-    
-    sky_mean, sky_median, sky_std = sigma_clipped_stats(
-        data, sigma=3.0, maxiters=10, mask=mask
-    )
-    
-    # Subtract sky
-    data -= sky_median
-    
-    # Normalize by exposure
-    data /= expt
-    
-    # Update image
-    img.data.data = data
-    img.cut_mask_image = np.zeros_like(data)
-    
-    # Extract cutout
-    imcut, cp = img.img_cut(ra, dec, cutr)
-    
-    # Calculate sigma image
-    sigmaimg = img.cal_sigma_image(expt, gain=1., fac1=1., fac2=1.)
-    sigmaimg[np.isnan(sigmaimg)] = 1e3
-    
-    # Store cut sigma
-    img.cut_sigma_image = sigmaimg[cp[2]:cp[3], cp[0]:cp[1]]
-    
-    # Generate detection mask
-    psf_fwhm = psfFWHM[Band]
-    mask0 = img.generate_cutmask(
-        psf_fwhm,
-        data=np.array(imcut),
-        nsigma=2.0,
-        npixels=10,
-        nlevels=16,
-        contrast=0.001,
-        deblend=True,
-        growmethod=True,
-        max_grow_size=8,
-        addgrow=3
-    )
-    
-    img.cut_mask_image = mask0
-    img.cut_mask_image[np.isnan(img.cut_image)] = 1
-    
-    # Write output
-    outname = cutpath + f'uvot_{{Band}}.fits'
-    img.write_imcut(ra, dec, outname, header=header)
+Reference snippet:
+- `DESI cutout procedure` in `cutimg_example.py`.
 
-print(f"Processed {len(Bands)} UVOT bands for {tagname}")
-```
+### 4) 2MASS
+Goal: robustly remove large-scale background before cutout.
 
-## Workflow Summary
+Procedure:
+- Load `2mass_{band}_tile.fits`.
+- Run polynomial sky subtraction:
+  - `img.sky_subtraction(polyfit=True, order=3, ...)`
+  - Keep mask growth and source-detection parameters consistent across J/H/K.
+- Optionally create diagnostic figure with:
+  - Original image + source mask
+  - Estimated sky component
+  - Sky-subtracted image
+- Cut image and build sigma/mask after sky subtraction.
+- Build empirical PSF with `epsf = img.generate_PSFs(...)` using 2MASS-specific thresholds.
+- Save cutout as `2mass_{band}.fits`.
+- Save PSF as `2mass_{band}_psf.fits`.
 
-1. **Load image** using `galfits.images.image()`
-2. **Extract metadata** from FITS header (EXPTIME, coordinates)
-3. **Create sky mask** by convolving with kernel and identifying zero-value regions
-4. **Calculate sky statistics** using sigma-clipping on unmasked pixels
-5. **Subtract sky** and normalize by exposure time
-6. **Generate cutout** using `img_cut(ra, dec, cutr)`
-7. **Calculate sigma image** using `cal_sigma_image(expt, gain)`
-8. **Generate detection mask** using `generate_cutmask()` with survey-specific PSF FWHM
-9. **Write FITS output** with proper WCS and header preservation
+Reference snippet:
+- `2MASS sky subtraction (required special case)` in `cutimg_example.py`.
 
-## Tips
+### 5) VISTA
+Goal: cut `vista_{band}_tile.fits`.
 
-- Use appropriate PSF FWHM values for each survey/instrument combination
-- Adjust `nsigma` and `npixels` parameters based on image depth and target brightness
-- For crowded fields, increase `deblend=True` and `max_grow_size`
-- Set `gain` parameter based on detector characteristics (default to 1.0 if unknown)
-- For UVOT images, handle gz-compressed files using gzip
-- Always mask NaN values after processing to avoid numerical issues
+Procedure:
+- Subtract `sky_median` from cutout or full image (choose one project-wide convention).
+- Build sigma and mask.
+- Save cut FITS.
 
-## Notes
+Reference snippet:
+- `VISTA cutout procedure` in `cutimg_example.py`.
 
-- This skill requires the `galfits` package, which provides specialized image handling for astronomical data
-- The `galfits` library uses `unit='cR'` by default, which preserves count rates
-- PSF FWHM values should be calibrated for each survey and filter
-- The mask generation uses SExtractor-like algorithms adapted for point source detection
-- For co-added images, ensure proper exposure time weighting
+### 6) WISE
+Goal: cut WISE coadds and generate robust masks for broad PSF channels.
+
+Procedure:
+- Load `allwise_{band}_cut.fits`.
+- Subtract `sky_median` only.
+- Use larger PSF FWHM per band (for example W1/W2 ~6 arcsec, W4 larger).
+- Cut image, sigma map, and mask.
+- Save `wise_{band}_cut.fits`.
+
+Reference snippet:
+- `WISE cutout procedure` in `cutimg_example.py`.
+
+### 7) unWISE
+Goal: same logic as WISE but on unWISE cut products.
+
+Procedure:
+- Load `unwise_{band}_cut.fits`.
+- Subtract `sky_median` only.
+- Generate sigma and mask (often smaller grow radius than WISE can be used).
+- Save `unwise_{band}_cut.fits`.
+
+Reference snippet:
+- `unWISE cutout procedure` in `cutimg_example.py`.
+
+### 8) Pan-STARRS
+Goal: produce consistent `ps1_{band}` cutouts and empirical PSFs.
+
+Procedure:
+- Load `ps1_{band}.fits`.
+- Subtract `sky_median` only.
+- Build cutout, sigma, and mask.
+- Save `ps1_{band}_cut.fits`.
+- Build empirical PSF with `epsf = img.generate_PSFs(...)` using Pan-STARRS-specific thresholds.
+- Save PSF as `ps1_{band}_psf.fits`.
+
+Reference snippet:
+- `Pan-STARRS cutout and empirical PSF generation` in `cutimg_example.py`.
+
+## Recommended Output Naming
+- Science cutout: `{survey}_{band}.fits` or `{survey}_{band}_cut.fits`
+- Optional sky-subtracted intermediate: `{survey}_{band}_ssimg.fits`
+- Optional PSF: `{survey}_{band}_psf.fits`
+- Optional QC plot: `{survey}_{band}_cutmask.png` or `{survey}_{band}ss.png`
+
+## Empirical PSF Policy
+- Only build empirical PSFs for 2MASS and Pan-STARRS.
+- Use `epsf = img.generate_PSFs(...)` in both cases, but with different parameter sets.
+- 2MASS PSF guideline:
+  - `psfFWHM=3`, `npixels=15`, `qt=0.85`, `sigfwhm=1.5`, `medianfwhm=3`, `size=41`.
+- Pan-STARRS PSF guideline:
+  - `psfFWHM=1.7`, `npixels=30`, `qt=0.1`, `sigfwhm=1`, `medianfwhm=6`, `size=61`.
+- Keep `sigmaimg` and `filepaths` survey-specific and always write the PSF file per band.
+
+## Quality Checks
+- Confirm target coordinates are centered in all cutouts.
+- Confirm mask covers contaminating sources but preserves target core.
+- Confirm sigma map has no zeros/NaNs in valid pixels.
+- Confirm sky subtraction did not remove extended target signal.
+
+## Notes for Agent Authors
+- Keep per-survey constants (`psfFWHM`, exposure conventions, mask growth) explicit.
+- Prefer one place for paths and target metadata.
+- Do not mix 2MASS sky-subtraction strategy with other surveys.
+- Treat `cutimg_example.py` as canonical snippet source and this file as policy/specification.
